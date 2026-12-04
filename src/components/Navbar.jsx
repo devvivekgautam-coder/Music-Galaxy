@@ -47,7 +47,7 @@ export default function Navbar() {
       <div className="nav-inner">
         <a className="nav-logo" href="#top" onClick={goHome}>
           <img
-            src="/assets/images/music-galaxy-logo.png"
+            src={`${import.meta.env.BASE_URL}assets/images/music-galaxy-logo.png`}
             alt="Music Galaxy"
             height="44"
           />

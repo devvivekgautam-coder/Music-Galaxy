@@ -46,7 +46,7 @@ export default function PlayerBar() {
         <div className="pb-cover-wrap">
           <img
             id="songCover"
-            src={currentSong?.cover || "/assets/images/item-1.jpg"}
+            src={currentSong?.cover || `${import.meta.env.BASE_URL}assets/images/item-1.jpg`}
             alt={currentSong ? `${currentSong.title} cover` : "Album cover"}
             className={`pb-cover ${isPlaying ? "spinning" : ""}`}
           />
