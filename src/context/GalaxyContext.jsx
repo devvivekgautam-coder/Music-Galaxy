@@ -7,7 +7,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { songs, TRENDING_IDS } from "../data/songs";
+import {
+  BROWSE_CATEGORIES,
+  CURATED_PLAYLISTS,
+  getAllAlbums,
+  getAllArtists,
+  songs as localSongs,
+} from "../data/songs";
+import { useYtMusicTrends } from "../hooks/useYtMusicTrends";
+import { usePwaController } from "../hooks/usePwaController";
+import { useMediaSession } from "../hooks/useMediaSession";
+import {
+  getYtMusicLyrics,
+  getYtMusicWatchPlaylist,
+} from "../services/ytMusic/ytMusicService";
 
 const GalaxyContext = createContext(null);
 const GOOGLE_CLIENT_ID = (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
@@ -53,34 +66,116 @@ function loadGoogleGsiScript() {
 }
 
 export function formatTime(t) {
-  if (!Number.isFinite(t) || t < 0) return "0:00";
+  if (!Number.isFinite(t) || t <= 0) return "0:00";
   const m = Math.floor(t / 60);
   const s = String(Math.floor(t % 60)).padStart(2, "0");
   return `${m}:${s}`;
 }
 
+export function formatTotalDuration(secondsList) {
+  const valid = secondsList.filter((s) => Number.isFinite(s) && s > 0);
+  if (!valid.length) return null;
+  const totalSec = Math.round(valid.reduce((acc, s) => acc + s, 0));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs} hr ${remMins} min`;
+  }
+  return `${mins} min ${secs} sec`;
+}
+
+function parseHashRoute() {
+  const rawHash = window.location.hash.replace(/^#/, "") || "/";
+  const [pathPart] = rawHash.split("?");
+  const segments = pathPart.split("/").filter(Boolean);
+
+  if (segments.length === 0) return { page: "home" };
+  const [first, second] = segments;
+
+  if (first === "search") return { page: "search" };
+  if (first === "library") return { page: "library" };
+  if (first === "profile") return { page: "profile" };
+  if (first === "liked") return { page: "playlist", kind: "liked", id: "liked" };
+  if (first === "recent") return { page: "playlist", kind: "recent", id: "recent" };
+  if (first === "playlist" && second) {
+    return { page: "playlist", kind: "auto", id: decodeURIComponent(second) };
+  }
+  if (first === "album" && second) {
+    return { page: "album", id: decodeURIComponent(second) };
+  }
+  if (first === "artist" && second) {
+    return { page: "artist", id: decodeURIComponent(second) };
+  }
+  if (first === "genre" && second) {
+    return { page: "genre", id: decodeURIComponent(second) };
+  }
+  return { page: "home" };
+}
+
+function buildInitialTrackMap() {
+  const map = new Map();
+  localSongs.forEach((s) => {
+    map.set(s.id, { ...s, source: "local", streamUrl: null });
+  });
+  const unifiedCache = readStorage("mg_track_cache", {});
+  Object.values(unifiedCache).forEach((t) => {
+    if (t && t.id && (t.source === "youtube" || t.source === "local")) {
+      map.set(t.id, { ...t, streamUrl: null });
+    }
+  });
+  return map;
+}
+
 export function GalaxyProvider({ children }) {
   const audioRef = useRef(null);
+  const ytControllerRef = useRef(null);
+  const activeSourceRef = useRef(null);
+  const mainScrollRef = useRef(null);
   const isSeekingRef = useRef(false);
   const lastVolumeRef = useRef(0.8);
   const toastTimerRef = useRef(null);
-  const deferredInstallRef = useRef(null);
   const autoPromptShownRef = useRef(false);
+
+  // Unified Track Registry (local + RapidAPI YouTube Music tracks)
+  const trackMapRef = useRef(null);
+  if (!trackMapRef.current) {
+    trackMapRef.current = buildInitialTrackMap();
+  }
+  const [, setTrackRegistryTick] = useState(0);
+
+  // Hash route
+  const [route, setRoute] = useState(() => parseHashRoute());
 
   // Persistent user library/auth state
   const [playlists, setPlaylists] = useState(() => readStorage("mg_playlists", []));
   const [favourites, setFavourites] = useState(() => readStorage("mg_favourites", []));
+  const [savedAlbums, setSavedAlbums] = useState(() => readStorage("mg_saved_albums", []));
+  const [likedCurated, setLikedCurated] = useState(() => readStorage("mg_liked_curated", []));
+  const [recentlyPlayed, setRecentlyPlayed] = useState(() => readStorage("mg_recent", []));
+  const [recentSearches, setRecentSearches] = useState(() =>
+    readStorage("mg_recent_searches", [])
+  );
+  const [songDurations, setSongDurations] = useState(() =>
+    readStorage("mg_durations", {})
+  );
   const [user, setUser] = useState(() => readStorage("mg_user", null));
 
-  // Navigation & filtering state
-  const [activeView, setActiveView] = useState({ type: "all", playlistId: null });
-  const [artistFilter, setArtistFilter] = useState("all");
+  // Search & UI layout state
   const [searchQuery, setSearchQuery] = useState("");
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isRightPanelOpen, setIsRightPanelOpen] = useState(true);
+  const [rightPanelTab, setRightPanelTab] = useState("now"); // 'now' | 'queue'
+  const [expandedTab, setExpandedTab] = useState(null); // null | 'player' | 'lyrics' | 'queue'
 
-  // Audio player state
-  const [currentIndex, setCurrentIndex] = useState(-1);
+  // Audio / Video player & queue state
+  const [queueIds, setQueueIds] = useState(() => localSongs.map((s) => s.id));
+  const [currentSongId, setCurrentSongId] = useState(null);
   const [hasLoadedSong, setHasLoadedSong] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isTrackLoading, setIsTrackLoading] = useState(false);
+  const [playbackError, setPlaybackError] = useState(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [progressPct, setProgressPct] = useState(0);
@@ -88,9 +183,14 @@ export function GalaxyProvider({ children }) {
   const [isShuffling, setIsShuffling] = useState(false);
   const [repeatMode, setRepeatMode] = useState("off"); // 'off' | 'all' | 'one'
 
+  // Real Lyrics cache by videoId
+  const [lyricsByVideoId, setLyricsByVideoId] = useState({});
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsError, setLyricsError] = useState(null);
+
   // Modals & toast state
   const [isCreatePlOpen, setIsCreatePlOpen] = useState(false);
-  const [addPlSongIndex, setAddPlSongIndex] = useState(null);
+  const [addPlTrackId, setAddPlTrackId] = useState(null);
   const [reopenAddAfterCreate, setReopenAddAfterCreate] = useState(null);
   const [authModal, setAuthModal] = useState({
     open: false,
@@ -99,14 +199,59 @@ export function GalaxyProvider({ children }) {
   });
   const [toast, setToast] = useState({ message: "", visible: false });
 
-  // Sync storage
-  useEffect(() => {
-    writeStorage("mg_playlists", playlists);
-  }, [playlists]);
+  const albums = useMemo(() => getAllAlbums(), []);
+  const artists = useMemo(() => getAllArtists(), []);
 
-  useEffect(() => {
-    writeStorage("mg_favourites", favourites);
-  }, [favourites]);
+  const persistRemoteTrackMetadata = useCallback((track) => {
+    if (!track || track.source === "local" || !track.id) return;
+    const cache = readStorage("mg_track_cache", {});
+    cache[track.id] = { ...track, streamUrl: null };
+    const keys = Object.keys(cache);
+    if (keys.length > 160) {
+      delete cache[keys[0]];
+    }
+    writeStorage("mg_track_cache", cache);
+  }, []);
+
+  const registerTracks = useCallback((trackList) => {
+    if (!Array.isArray(trackList) || !trackList.length) return;
+    let changed = false;
+    trackList.forEach((t) => {
+      if (t && t.id) {
+        const prev = trackMapRef.current.get(t.id);
+        if (!prev || prev.title !== t.title || prev.artwork !== t.artwork) {
+          trackMapRef.current.set(t.id, { ...t, streamUrl: null });
+          changed = true;
+        }
+        if (Number.isFinite(t.duration) && t.duration > 0) {
+          setSongDurations((dPrev) =>
+            dPrev[t.id] === t.duration ? dPrev : { ...dPrev, [t.id]: t.duration }
+          );
+        }
+      }
+    });
+    if (changed) setTrackRegistryTick((n) => n + 1);
+  }, []);
+
+  const getTrackById = useCallback((id) => {
+    if (id === null || id === undefined) return null;
+    return trackMapRef.current.get(id) || null;
+  }, []);
+
+  // RapidAPI YouTube Music Trends hook
+  const trendingState = useYtMusicTrends({ country: "IN", registerTracks });
+
+  // Sync storage
+  useEffect(() => writeStorage("mg_playlists", playlists), [playlists]);
+  useEffect(() => writeStorage("mg_favourites", favourites), [favourites]);
+  useEffect(() => writeStorage("mg_saved_albums", savedAlbums), [savedAlbums]);
+  useEffect(() => writeStorage("mg_liked_curated", likedCurated), [likedCurated]);
+  useEffect(() => writeStorage("mg_recent", recentlyPlayed), [recentlyPlayed]);
+  useEffect(
+    () => writeStorage("mg_recent_searches", recentSearches),
+    [recentSearches]
+  );
+  useEffect(() => writeStorage("mg_durations", songDurations), [songDurations]);
 
   useEffect(() => {
     if (user) {
@@ -120,11 +265,30 @@ export function GalaxyProvider({ children }) {
     }
   }, [user]);
 
-  // Body class for player bar spacing
+  // Hashchange listener
   useEffect(() => {
-    document.body.classList.toggle("player-visible", hasLoadedSong);
-    return () => document.body.classList.remove("player-visible");
-  }, [hasLoadedSong]);
+    const onHashChange = () => {
+      setRoute(parseHashRoute());
+      if (mainScrollRef.current) {
+        mainScrollRef.current.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const navigate = useCallback((path) => {
+    const clean = path.startsWith("/") ? path : `/${path}`;
+    const targetHash = `#${clean}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    } else {
+      setRoute(parseHashRoute());
+    }
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, []);
 
   // Auto-show login modal a few seconds after visiting when logged out
   useEffect(() => {
@@ -139,30 +303,17 @@ export function GalaxyProvider({ children }) {
     return () => clearTimeout(timer);
   }, [user]);
 
-  // PWA install prompt listener
-  useEffect(() => {
-    const onBeforeInstall = (e) => {
-      e.preventDefault();
-      deferredInstallRef.current = e;
-    };
-    window.addEventListener("beforeinstallprompt", onBeforeInstall);
-    return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
-  }, []);
-
   const showToast = useCallback((message) => {
     setToast({ message, visible: true });
     clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => {
       setToast((prev) => ({ ...prev, visible: false }));
-    }, 2800);
+    }, 3200);
   }, []);
 
-  const scrollToMain = useCallback(() => {
-    const target = document.getElementById("mainGrid");
-    if (target) target.scrollIntoView({ behavior: "smooth" });
-  }, []);
+  const pwa = usePwaController({ onNotify: showToast });
+  const handleInstallClick = pwa.triggerInstall;
 
-  // Auth Gate: prevents any playback until user logs in
   const requireAuth = useCallback(() => {
     if (user) return true;
     autoPromptShownRef.current = true;
@@ -171,43 +322,202 @@ export function GalaxyProvider({ children }) {
     return false;
   }, [showToast, user]);
 
-  // Playback core
-  const playSong = useCallback(
-    (index) => {
-      if (!requireAuth()) return;
-      if (index < 0 || index >= songs.length) return;
-      const song = songs[index];
+  // Provider Coordinator: Official YouTube IFrame Player or Local Catalog HTML5 Audio
+  const startAudioBySong = useCallback(
+    async (trackInput, customQueueIds = null) => {
+      if (!trackInput) return;
+
+      const track = trackInput;
+      registerTracks([track]);
+
+      if (track.source !== "local") {
+        persistRemoteTrackMetadata(track);
+      }
+
+      if (Array.isArray(customQueueIds) && customQueueIds.length > 0) {
+        setQueueIds(customQueueIds);
+      }
+
+      setCurrentSongId(track.id);
+      setHasLoadedSong(true);
+      setPlaybackError(null);
+      setIsTrackLoading(true);
+      setCurrentTime(0);
+      setDuration(songDurations[track.id] || track.duration || 0);
+      setProgressPct(0);
+      activeSourceRef.current = track.source === "youtube" ? "youtube" : "local";
+
+      // PROVIDER 1: YOUTUBE MUSIC (Official YouTube IFrame Player API)
+      if (track.source === "youtube") {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.removeAttribute("src");
+          audio.load();
+        }
+
+        if (track.isStreamable === false || !track.videoId) {
+          setIsTrackLoading(false);
+          setIsPlaying(false);
+          const msg = "This video is unavailable or restricted.";
+          setPlaybackError(msg);
+          showToast(`⚠️ ${msg}`);
+          return;
+        }
+
+        setRecentlyPlayed((prev) =>
+          [track.id, ...prev.filter((id) => id !== track.id)].slice(0, 18)
+        );
+
+        ytControllerRef.current?.loadVideo(track.videoId);
+        return;
+      }
+
+      // PROVIDER 2: LOCAL CATALOG (HTML5 Audio)
+      ytControllerRef.current?.stop();
+
       const audio = audioRef.current;
       if (!audio) return;
 
-      setCurrentIndex(index);
-      setHasLoadedSong(true);
-      setCurrentTime(0);
-      setDuration(0);
-      setProgressPct(0);
+      const streamUrl = track.src || null;
+      if (!streamUrl) {
+        setIsTrackLoading(false);
+        setIsPlaying(false);
+        const msg = "Audio source unavailable for this track.";
+        setPlaybackError(msg);
+        showToast(`⚠️ ${msg}`);
+        return;
+      }
 
-      audio.src = song.src;
+      setRecentlyPlayed((prev) =>
+        [track.id, ...prev.filter((id) => id !== track.id)].slice(0, 18)
+      );
+
+      audio.pause();
+      audio.src = streamUrl;
       audio.volume = volume;
       audio.load();
 
-      const playPromise = audio.play();
-      if (playPromise !== undefined) {
-        playPromise.catch((err) => {
-          if (err && err.name !== "AbortError") {
-            setIsPlaying(false);
-          }
-        });
+      try {
+        const playPromise = audio.play();
+        if (playPromise !== undefined) {
+          await playPromise;
+        }
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        setIsTrackLoading(false);
+        setIsPlaying(false);
+        if (err?.name === "NotAllowedError") {
+          showToast("🔊 Browser autoplay paused — tap Play to start audio.");
+        } else {
+          const msg = "Unable to play this track right now.";
+          setPlaybackError(msg);
+          showToast(`⚠️ ${msg}`);
+        }
       }
     },
-    [requireAuth, volume]
+    [
+      persistRemoteTrackMetadata,
+      registerTracks,
+      showToast,
+      songDurations,
+      volume,
+    ]
+  );
+
+  const playSong = useCallback(
+    (indexOrTrack, customList = null) => {
+      if (!requireAuth()) return;
+      const track =
+        typeof indexOrTrack === "number"
+          ? localSongs[indexOrTrack]
+          : indexOrTrack;
+      if (!track) return;
+
+      if (currentSongId === track.id && hasLoadedSong && !playbackError) {
+        if (track.source === "youtube") {
+          if (isPlaying) ytControllerRef.current?.pause();
+          else ytControllerRef.current?.play();
+          return;
+        }
+        if (audioRef.current) {
+          if (audioRef.current.paused) audioRef.current.play().catch(() => {});
+          else audioRef.current.pause();
+          return;
+        }
+      }
+
+      if (Array.isArray(customList) && customList.length > 0) {
+        registerTracks(customList);
+      }
+
+      const nextQueueIds =
+        Array.isArray(customList) && customList.length > 0
+          ? customList.map((s) => s.id)
+          : queueIds.includes(track.id)
+            ? null
+            : [track.id, ...queueIds.filter((id) => id !== track.id)];
+
+      startAudioBySong(track, nextQueueIds);
+    },
+    [
+      currentSongId,
+      hasLoadedSong,
+      isPlaying,
+      playbackError,
+      queueIds,
+      registerTracks,
+      requireAuth,
+      startAudioBySong,
+    ]
+  );
+
+  const playTrackList = useCallback(
+    (trackList, startIndex = 0, shuffleStart = false) => {
+      if (!requireAuth()) return;
+      if (!trackList || !trackList.length) {
+        showToast("Is collection mein abhi koi song nahi hai");
+        return;
+      }
+      registerTracks(trackList);
+      const ids = trackList.map((s) => s.id);
+      let idx = startIndex;
+      if (shuffleStart) {
+        setIsShuffling(true);
+        idx = Math.floor(Math.random() * trackList.length);
+      }
+      startAudioBySong(trackList[idx] || trackList[0], ids);
+    },
+    [registerTracks, requireAuth, showToast, startAudioBySong]
   );
 
   const togglePlayPause = useCallback(() => {
     if (!requireAuth()) return;
-    if (!hasLoadedSong) {
-      playSong(0);
+    if (!hasLoadedSong || !currentSongId) {
+      const initialList =
+        trendingState.trendingSongs.length > 0
+          ? trendingState.trendingSongs
+          : localSongs;
+      registerTracks(initialList);
+      startAudioBySong(
+        initialList[0],
+        initialList.map((s) => s.id)
+      );
       return;
     }
+
+    const activeTrack = getTrackById(currentSongId);
+    if (playbackError && activeTrack) {
+      startAudioBySong(activeTrack);
+      return;
+    }
+
+    if (activeTrack?.source === "youtube") {
+      if (isPlaying) ytControllerRef.current?.pause();
+      else ytControllerRef.current?.play();
+      return;
+    }
+
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
@@ -215,51 +525,106 @@ export function GalaxyProvider({ children }) {
     } else {
       audio.pause();
     }
-  }, [hasLoadedSong, playSong, requireAuth]);
+  }, [
+    currentSongId,
+    getTrackById,
+    hasLoadedSong,
+    isPlaying,
+    playbackError,
+    registerTracks,
+    requireAuth,
+    startAudioBySong,
+    trendingState.trendingSongs,
+  ]);
 
   const nextSong = useCallback(
     (manualTrigger = false) => {
       if (!requireAuth()) return;
-      if (!hasLoadedSong) {
-        playSong(0);
+      const activeQueue = queueIds.length
+        ? queueIds
+        : (trendingState.trendingSongs.length
+            ? trendingState.trendingSongs
+            : localSongs
+          ).map((s) => s.id);
+
+      if (!hasLoadedSong || !currentSongId) {
+        const first = getTrackById(activeQueue[0]) || localSongs[0];
+        startAudioBySong(first, activeQueue);
         return;
       }
+
       if (isShuffling) {
-        let r = Math.floor(Math.random() * songs.length);
-        while (r === currentIndex && songs.length > 1) {
-          r = Math.floor(Math.random() * songs.length);
-        }
-        playSong(r);
+        const pool =
+          activeQueue.length > 1
+            ? activeQueue.filter((id) => id !== currentSongId)
+            : activeQueue;
+        const pickId = pool[Math.floor(Math.random() * pool.length)];
+        const picked = getTrackById(pickId) || localSongs[0];
+        startAudioBySong(picked);
         return;
       }
-      const nextIdx = currentIndex + 1;
-      if (nextIdx >= songs.length) {
+
+      const pos = activeQueue.indexOf(currentSongId);
+      const nextPos = pos + 1;
+      if (nextPos >= activeQueue.length) {
         if (repeatMode === "all" || manualTrigger) {
-          playSong(0);
+          const first = getTrackById(activeQueue[0]) || localSongs[0];
+          startAudioBySong(first);
         } else {
           setIsPlaying(false);
         }
         return;
       }
-      playSong(nextIdx);
+      const nextTrack = getTrackById(activeQueue[nextPos]) || localSongs[0];
+      startAudioBySong(nextTrack);
     },
-    [currentIndex, hasLoadedSong, isShuffling, playSong, repeatMode, requireAuth]
+    [
+      currentSongId,
+      getTrackById,
+      hasLoadedSong,
+      isShuffling,
+      queueIds,
+      repeatMode,
+      requireAuth,
+      startAudioBySong,
+      trendingState.trendingSongs,
+    ]
   );
 
   const prevSong = useCallback(() => {
     if (!requireAuth()) return;
-    if (!hasLoadedSong) {
-      playSong(0);
+    const activeQueue = queueIds.length ? queueIds : localSongs.map((s) => s.id);
+    if (!hasLoadedSong || !currentSongId) {
+      const first = getTrackById(activeQueue[0]) || localSongs[0];
+      startAudioBySong(first, activeQueue);
       return;
     }
-    const audio = audioRef.current;
-    if (audio && audio.currentTime > 3) {
-      audio.currentTime = 0;
+
+    const activeTrack = getTrackById(currentSongId);
+    if (currentTime > 3) {
+      if (activeTrack?.source === "youtube") {
+        ytControllerRef.current?.seekTo(0);
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = 0;
+      }
+      setCurrentTime(0);
+      setProgressPct(0);
       return;
     }
-    const prevIdx = (currentIndex - 1 + songs.length) % songs.length;
-    playSong(prevIdx);
-  }, [currentIndex, hasLoadedSong, playSong, requireAuth]);
+
+    const pos = activeQueue.indexOf(currentSongId);
+    const prevPos = (pos - 1 + activeQueue.length) % activeQueue.length;
+    const prevTrack = getTrackById(activeQueue[prevPos]) || localSongs[0];
+    startAudioBySong(prevTrack);
+  }, [
+    currentSongId,
+    currentTime,
+    getTrackById,
+    hasLoadedSong,
+    queueIds,
+    requireAuth,
+    startAudioBySong,
+  ]);
 
   const toggleShuffle = useCallback(() => {
     setIsShuffling((prev) => {
@@ -285,13 +650,70 @@ export function GalaxyProvider({ children }) {
   }, [showToast]);
 
   const shufflePlay = useCallback(() => {
-    if (!requireAuth()) return;
-    setIsShuffling(true);
-    playSong(Math.floor(Math.random() * songs.length));
-    scrollToMain();
-  }, [playSong, requireAuth, scrollToMain]);
+    const pool =
+      trendingState.trendingSongs.length > 0
+        ? trendingState.trendingSongs
+        : localSongs;
+    playTrackList(pool, 0, true);
+  }, [playTrackList, trendingState.trendingSongs]);
 
-  // Seek & Volume controls
+  // Fetch real Lyrics when ExpandedPlayer opens on Lyrics tab for a YouTube track
+  useEffect(() => {
+    if (expandedTab !== "lyrics") return;
+    const activeTrack = currentSongId ? getTrackById(currentSongId) : null;
+    if (!activeTrack || activeTrack.source !== "youtube" || !activeTrack.videoId) {
+      setLyricsError(null);
+      setLyricsLoading(false);
+      return;
+    }
+
+    const vid = activeTrack.videoId;
+    if (lyricsByVideoId[vid]) {
+      setLyricsError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLyricsLoading(true);
+    setLyricsError(null);
+
+    (async () => {
+      try {
+        const wp = await getYtMusicWatchPlaylist(vid, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+
+        if (!wp.lyricsBrowseId) {
+          setLyricsByVideoId((prev) => ({
+            ...prev,
+            [vid]: { lyrics: "", source: "", unavailable: true },
+          }));
+          return;
+        }
+
+        const lyr = await getYtMusicLyrics(wp.lyricsBrowseId, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+
+        setLyricsByVideoId((prev) => ({
+          ...prev,
+          [vid]: lyr || { lyrics: "", source: "", unavailable: true },
+        }));
+      } catch (err) {
+        if (err?.name !== "AbortError") {
+          setLyricsError(err?.message || "Could not load lyrics.");
+        }
+      } finally {
+        if (!controller.signal.aborted) setLyricsLoading(false);
+      }
+    })();
+
+    return () => controller.abort();
+  }, [currentSongId, expandedTab, getTrackById, lyricsByVideoId]);
+
+  // Seek & Volume
   const startSeeking = useCallback(() => {
     isSeekingRef.current = true;
   }, []);
@@ -300,50 +722,170 @@ export function GalaxyProvider({ children }) {
     isSeekingRef.current = false;
   }, []);
 
-  const handleSeekInput = useCallback((pctValue) => {
-    const pct = Math.max(0, Math.min(100, parseFloat(pctValue) || 0));
-    setProgressPct(pct);
-    const audio = audioRef.current;
-    if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
-      const targetTime = (pct * audio.duration) / 100;
-      setCurrentTime(targetTime);
-      audio.currentTime = targetTime;
-    }
-  }, []);
+  const handleSeekInput = useCallback(
+    (pctValue) => {
+      const pct = Math.max(0, Math.min(100, parseFloat(pctValue) || 0));
+      setProgressPct(pct);
+
+      const activeTrack = currentSongId ? getTrackById(currentSongId) : null;
+      if (activeTrack?.source === "youtube") {
+        const total = duration || activeTrack.duration || 0;
+        if (total > 0) {
+          const targetSec = (pct * total) / 100;
+          setCurrentTime(targetSec);
+          ytControllerRef.current?.seekTo(targetSec);
+        }
+        return;
+      }
+
+      const audio = audioRef.current;
+      if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
+        const targetTime = (pct * audio.duration) / 100;
+        setCurrentTime(targetTime);
+        audio.currentTime = targetTime;
+      }
+    },
+    [currentSongId, duration, getTrackById]
+  );
 
   const handleVolumeChange = useCallback((val) => {
     const clamped = Math.max(0, Math.min(1, parseFloat(val) || 0));
     setVolume(clamped);
     if (clamped > 0) lastVolumeRef.current = clamped;
-    if (audioRef.current) {
-      audioRef.current.volume = clamped;
-    }
+    if (audioRef.current) audioRef.current.volume = clamped;
+    ytControllerRef.current?.setVolume(clamped);
   }, []);
 
   const toggleMute = useCallback(() => {
     setVolume((prev) => {
-      const next = prev > 0 ? 0 : lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+      const next =
+        prev > 0 ? 0 : lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
       if (prev > 0) lastVolumeRef.current = prev;
       if (audioRef.current) audioRef.current.volume = next;
+      ytControllerRef.current?.setVolume(next);
       return next;
     });
   }, []);
 
-  // Audio element events
+  // YouTube Player Sync Callbacks
+  const registerYoutubeController = useCallback((ctrl) => {
+    ytControllerRef.current = ctrl;
+  }, []);
+
+  const onYoutubeStateSync = useCallback(
+    ({ playing, loading, duration: ytDur, currentTime: ytCur }) => {
+      if (activeSourceRef.current !== "youtube") return;
+      if (typeof loading === "boolean") setIsTrackLoading(loading);
+      if (typeof playing === "boolean") {
+        setIsPlaying(playing);
+        if (playing) setPlaybackError(null);
+      }
+      if (Number.isFinite(ytDur) && ytDur > 0) {
+        setDuration(ytDur);
+        if (currentSongId) {
+          setSongDurations((prev) =>
+            prev[currentSongId] === ytDur ? prev : { ...prev, [currentSongId]: ytDur }
+          );
+        }
+      }
+      if (Number.isFinite(ytCur) && ytCur >= 0 && !isSeekingRef.current) {
+        setCurrentTime(ytCur);
+        const total = ytDur || duration || 0;
+        if (total > 0) setProgressPct((ytCur / total) * 100);
+      }
+    },
+    [currentSongId, duration]
+  );
+
+  const onYoutubeTimeSync = useCallback(
+    (cur, dur) => {
+      if (activeSourceRef.current !== "youtube") return;
+      if (isSeekingRef.current) return;
+      if (Number.isFinite(cur) && cur >= 0) {
+        setCurrentTime(cur);
+        const total = Number.isFinite(dur) && dur > 0 ? dur : duration;
+        if (Number.isFinite(dur) && dur > 0 && dur !== duration) {
+          setDuration(dur);
+        }
+        if (total > 0) {
+          setProgressPct((cur / total) * 100);
+        }
+      }
+    },
+    [duration]
+  );
+
+  const onYoutubeEnded = useCallback(() => {
+    if (activeSourceRef.current !== "youtube") return;
+    if (repeatMode === "one") {
+      ytControllerRef.current?.seekTo(0);
+      ytControllerRef.current?.play();
+      return;
+    }
+    nextSong(false);
+  }, [nextSong, repeatMode]);
+
+  const onYoutubeError = useCallback(
+    (message) => {
+      if (activeSourceRef.current !== "youtube") return;
+      setIsTrackLoading(false);
+      setIsPlaying(false);
+      setPlaybackError(message);
+      showToast(`⚠️ ${message}`);
+    },
+    [showToast]
+  );
+
+  // HTML5 Audio events (for Local tracks)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     audio.volume = volume;
 
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const isAudioTrackActive = () => {
+      const t = currentSongId ? getTrackById(currentSongId) : null;
+      return t && t.source !== "youtube";
+    };
+
+    const onLoadStart = () => {
+      if (hasLoadedSong && isAudioTrackActive()) setIsTrackLoading(true);
+    };
+    const onWaiting = () => {
+      if (hasLoadedSong && isAudioTrackActive()) setIsTrackLoading(true);
+    };
+    const onCanPlay = () => {
+      if (!isAudioTrackActive()) return;
+      setIsTrackLoading(false);
+      setPlaybackError(null);
+    };
+    const onPlaying = () => {
+      if (!isAudioTrackActive()) return;
+      setIsTrackLoading(false);
+      setIsPlaying(true);
+      setPlaybackError(null);
+    };
+    const onPlay = () => {
+      if (isAudioTrackActive()) setIsPlaying(true);
+    };
+    const onPause = () => {
+      if (isAudioTrackActive()) setIsPlaying(false);
+    };
     const onLoadedMetadata = () => {
+      if (!isAudioTrackActive()) return;
+      setIsTrackLoading(false);
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
+        if (currentSongId !== null) {
+          setSongDurations((prev) =>
+            prev[currentSongId] === audio.duration
+              ? prev
+              : { ...prev, [currentSongId]: audio.duration }
+          );
+        }
       }
     };
     const onTimeUpdate = () => {
-      if (isSeekingRef.current) return;
+      if (isSeekingRef.current || !isAudioTrackActive()) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setCurrentTime(audio.currentTime);
         setDuration(audio.duration);
@@ -351,12 +893,16 @@ export function GalaxyProvider({ children }) {
       }
     };
     const onError = () => {
-      if (hasLoadedSong) {
-        showToast("⚠️ Audio load nahi ho paaya, next song try karein");
+      if (hasLoadedSong && isAudioTrackActive() && audio.getAttribute("src")) {
+        setIsTrackLoading(false);
         setIsPlaying(false);
+        const msg = "Audio failed to load for this track.";
+        setPlaybackError(msg);
+        showToast(`⚠️ ${msg}`);
       }
     };
     const onEnded = () => {
+      if (!isAudioTrackActive()) return;
       if (repeatMode === "one") {
         audio.currentTime = 0;
         audio.play().catch(() => {});
@@ -365,6 +911,10 @@ export function GalaxyProvider({ children }) {
       nextSong(false);
     };
 
+    audio.addEventListener("loadstart", onLoadStart);
+    audio.addEventListener("waiting", onWaiting);
+    audio.addEventListener("canplay", onCanPlay);
+    audio.addEventListener("playing", onPlaying);
     audio.addEventListener("play", onPlay);
     audio.addEventListener("pause", onPause);
     audio.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -373,6 +923,10 @@ export function GalaxyProvider({ children }) {
     audio.addEventListener("ended", onEnded);
 
     return () => {
+      audio.removeEventListener("loadstart", onLoadStart);
+      audio.removeEventListener("waiting", onWaiting);
+      audio.removeEventListener("canplay", onCanPlay);
+      audio.removeEventListener("playing", onPlaying);
       audio.removeEventListener("play", onPlay);
       audio.removeEventListener("pause", onPause);
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -380,38 +934,54 @@ export function GalaxyProvider({ children }) {
       audio.removeEventListener("error", onError);
       audio.removeEventListener("ended", onEnded);
     };
-  }, [hasLoadedSong, nextSong, repeatMode, showToast, volume]);
+  }, [
+    currentSongId,
+    getTrackById,
+    hasLoadedSong,
+    nextSong,
+    repeatMode,
+    showToast,
+    volume,
+  ]);
 
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         setIsCreatePlOpen(false);
-        setAddPlSongIndex(null);
+        setAddPlTrackId(null);
         setAuthModal((prev) => ({ ...prev, open: false }));
+        setExpandedTab(null);
+        pwa.closeInstallGuide();
         return;
       }
 
-      if (isCreatePlOpen || addPlSongIndex !== null || authModal.open) return;
+      if (isCreatePlOpen || addPlTrackId !== null || authModal.open) return;
 
       const tag = e.target.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
+      const activeTrack = currentSongId ? getTrackById(currentSongId) : null;
       const audio = audioRef.current;
+
       if (e.code === "Space") {
         e.preventDefault();
         togglePlayPause();
-      } else if (
-        e.code === "ArrowRight" &&
-        hasLoadedSong &&
-        audio &&
-        Number.isFinite(audio.duration)
-      ) {
+      } else if (e.code === "ArrowRight" && hasLoadedSong) {
         e.preventDefault();
-        audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
-      } else if (e.code === "ArrowLeft" && hasLoadedSong && audio) {
+        if (activeTrack?.source === "youtube") {
+          const nextT = Math.min(duration || 9999, currentTime + 5);
+          ytControllerRef.current?.seekTo(nextT);
+        } else if (audio && Number.isFinite(audio.duration)) {
+          audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
+        }
+      } else if (e.code === "ArrowLeft" && hasLoadedSong) {
         e.preventDefault();
-        audio.currentTime = Math.max(0, audio.currentTime - 5);
+        if (activeTrack?.source === "youtube") {
+          ytControllerRef.current?.seekTo(Math.max(0, currentTime - 5));
+        } else if (audio) {
+          audio.currentTime = Math.max(0, audio.currentTime - 5);
+        }
       } else if (e.code === "ArrowUp") {
         e.preventDefault();
         handleVolumeChange(Math.min(1, +(volume + 0.1).toFixed(2)));
@@ -426,40 +996,81 @@ export function GalaxyProvider({ children }) {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [
-    addPlSongIndex,
+    addPlTrackId,
     authModal.open,
+    currentSongId,
+    currentTime,
+    duration,
+    getTrackById,
     handleVolumeChange,
     hasLoadedSong,
     isCreatePlOpen,
+    pwa,
     toggleMute,
     togglePlayPause,
     volume,
   ]);
 
-  // Favourites & Playlists actions
+  // Favourites & Playlists & Saved Albums
   const toggleFavourite = useCallback(
-    (songId) => {
-      const song = songs.find((s) => s.id === songId);
+    (songId, trackObj = null) => {
+      const track = trackObj || getTrackById(songId);
+      if (track) {
+        registerTracks([track]);
+        persistRemoteTrackMetadata(track);
+      }
       setFavourites((prev) => {
         const exists = prev.includes(songId);
         showToast(
           exists
-            ? `💔 Removed "${song?.title || "Song"}" from Favourites`
-            : `❤️ Added "${song?.title || "Song"}" to Favourites`
+            ? `Removed "${track?.title || "Song"}" from Liked Songs`
+            : `💚 Added "${track?.title || "Song"}" to Liked Songs`
         );
-        return exists ? prev.filter((id) => id !== songId) : [...prev, songId];
+        return exists ? prev.filter((id) => id !== songId) : [songId, ...prev];
+      });
+    },
+    [getTrackById, persistRemoteTrackMetadata, registerTracks, showToast]
+  );
+
+  const toggleCurrentFavourite = useCallback(() => {
+    if (!currentSongId) {
+      showToast("🎵 Pehle koi song play karo!");
+      return;
+    }
+    toggleFavourite(currentSongId);
+  }, [currentSongId, showToast, toggleFavourite]);
+
+  const toggleSavedAlbum = useCallback(
+    (albumId) => {
+      setSavedAlbums((prev) => {
+        const exists = prev.includes(albumId);
+        showToast(
+          exists
+            ? "Removed album from Your Library"
+            : "💚 Saved album to Your Library"
+        );
+        return exists ? prev.filter((id) => id !== albumId) : [albumId, ...prev];
       });
     },
     [showToast]
   );
 
-  const toggleCurrentFavourite = useCallback(() => {
-    if (currentIndex < 0 || !songs[currentIndex]) {
-      showToast("🎵 Pehle koi song play karo!");
-      return;
-    }
-    toggleFavourite(songs[currentIndex].id);
-  }, [currentIndex, showToast, toggleFavourite]);
+  const toggleLikedCurated = useCallback(
+    (playlistId) => {
+      setLikedCurated((prev) => {
+        const exists = prev.includes(playlistId);
+        showToast(
+          exists
+            ? "Removed playlist from Your Library"
+            : "💚 Saved playlist to Your Library"
+        );
+        return exists
+          ? prev.filter((id) => id !== playlistId)
+          : [playlistId, ...prev];
+      });
+    },
+    [showToast]
+  );
 
   const createPlaylist = useCallback(
     (name) => {
@@ -469,7 +1080,7 @@ export function GalaxyProvider({ children }) {
         return null;
       }
       const newPl = { id: Date.now(), name: trimmed, songs: [] };
-      setPlaylists((prev) => [...prev, newPl]);
+      setPlaylists((prev) => [newPl, ...prev]);
       showToast(`🎵 "${trimmed}" playlist banayi gayi!`);
       return newPl;
     },
@@ -479,27 +1090,26 @@ export function GalaxyProvider({ children }) {
   const deletePlaylist = useCallback(
     (id) => {
       setPlaylists((prev) => prev.filter((p) => p.id !== id));
-      showToast("🗑️ Playlist delete kar di gayi");
-      setActiveView((prev) =>
-        prev.type === "playlist" && prev.playlistId === id
-          ? { type: "all", playlistId: null }
-          : prev
-      );
+      showToast("🗑️ Playlist deleted");
+      if (route.page === "playlist" && String(route.id) === String(id)) {
+        navigate("/");
+      }
     },
-    [showToast]
+    [navigate, route, showToast]
   );
 
   const toggleSongInPlaylist = useCallback(
     (playlistId, songId) => {
-      const song = songs.find((s) => s.id === songId);
+      const track = getTrackById(songId);
+      if (track) persistRemoteTrackMetadata(track);
       setPlaylists((prev) =>
         prev.map((pl) => {
           if (pl.id !== playlistId) return pl;
           const alreadyIn = pl.songs.includes(songId);
           showToast(
             alreadyIn
-              ? `Removed "${song?.title || "Song"}" from ${pl.name}`
-              : `✅ Added "${song?.title || "Song"}" to ${pl.name}`
+              ? `Removed "${track?.title || "Song"}" from ${pl.name}`
+              : `✅ Added "${track?.title || "Song"}" to ${pl.name}`
           );
           return {
             ...pl,
@@ -510,7 +1120,7 @@ export function GalaxyProvider({ children }) {
         })
       );
     },
-    [showToast]
+    [getTrackById, persistRemoteTrackMetadata, showToast]
   );
 
   const removeSongFromPlaylist = useCallback(
@@ -526,62 +1136,78 @@ export function GalaxyProvider({ children }) {
     [showToast]
   );
 
-  // Navigation helpers
-  const showAllSongs = useCallback(() => {
-    setSearchQuery("");
-    setArtistFilter("all");
-    setActiveView({ type: "all", playlistId: null });
-  }, []);
-
-  const showTrending = useCallback(() => {
-    setSearchQuery("");
-    setActiveView({ type: "trending", playlistId: null });
-  }, []);
-
-  const showLibrary = useCallback(() => {
-    setSearchQuery("");
-    setActiveView({ type: "library", playlistId: null });
-  }, []);
-
-  const showFavourites = useCallback(() => {
-    setSearchQuery("");
-    setActiveView({ type: "favourites", playlistId: null });
-  }, []);
-
-  const showPlaylist = useCallback((playlistId) => {
-    setSearchQuery("");
-    setActiveView({ type: "playlist", playlistId });
-  }, []);
-
-  const selectArtistFilter = useCallback((query) => {
-    setSearchQuery("");
-    setActiveView({ type: "all", playlistId: null });
-    setArtistFilter(query);
-  }, []);
-
-  const goHome = useCallback(
-    (e) => {
-      if (e) e.preventDefault();
-      showAllSongs();
-      scrollToMain();
-    },
-    [scrollToMain, showAllSongs]
-  );
-
-  // Auth & Install
-  const handleInstallClick = useCallback(
-    async (e) => {
-      if (e) e.preventDefault();
-      if (deferredInstallRef.current) {
-        deferredInstallRef.current.prompt();
-        const choice = await deferredInstallRef.current.userChoice;
-        deferredInstallRef.current = null;
-        if (choice.outcome === "accepted") {
-          showToast("🚀 Music Galaxy install ho raha hai!");
-        }
+  const openAddToPlaylistModal = useCallback(
+    (trackOrIdOrIndex) => {
+      if (trackOrIdOrIndex === null || trackOrIdOrIndex === undefined) return;
+      if (typeof trackOrIdOrIndex === "object" && trackOrIdOrIndex.id) {
+        registerTracks([trackOrIdOrIndex]);
+        persistRemoteTrackMetadata(trackOrIdOrIndex);
+        setAddPlTrackId(trackOrIdOrIndex.id);
         return;
       }
-      showToast("📱 Browser menu → 'Add to Home Screen' / 'Install App' use karein!");
+      if (typeof trackOrIdOrIndex === "number" && localSongs[trackOrIdOrIndex]) {
+        setAddPlTrackId(localSongs[trackOrIdOrIndex].id);
+        return;
+      }
+      setAddPlTrackId(trackOrIdOrIndex);
+    },
+    [persistRemoteTrackMetadata, registerTracks]
+  );
+
+  const recordSearchTerm = useCallback((term) => {
+    const clean = term.trim();
+    if (!clean) return;
+    setRecentSearches((prev) =>
+      [clean, ...prev.filter((t) => t.toLowerCase() !== clean.toLowerCase())].slice(
+        0,
+        8
+      )
+    );
+  }, []);
+
+  const removeRecentSearch = useCallback((term) => {
+    setRecentSearches((prev) => prev.filter((t) => t !== term));
+  }, []);
+
+  const clearRecentSearches = useCallback(() => {
+    setRecentSearches([]);
+  }, []);
+
+  const toggleRightPanel = useCallback(
+    (tab = null) => {
+      if (tab) {
+        setRightPanelTab(tab);
+        setIsRightPanelOpen((prev) =>
+          prev && rightPanelTab === tab ? false : true
+        );
+      } else {
+        setIsRightPanelOpen((prev) => !prev);
+      }
+    },
+    [rightPanelTab]
+  );
+
+  const openExpandedPlayer = useCallback((tab = "player") => {
+    setExpandedTab(tab);
+  }, []);
+
+  const closeExpandedPlayer = useCallback(() => {
+    setExpandedTab(null);
+  }, []);
+
+  const shareCurrentView = useCallback(
+    async (title) => {
+      const url = window.location.href;
+      try {
+        if (navigator.share) {
+          await navigator.share({ title: `${title} — Music Galaxy`, url });
+          return;
+        }
+        await navigator.clipboard.writeText(url);
+        showToast(`🔗 Link copied for "${title}"`);
+      } catch {
+        showToast(`🔗 Share URL: ${url}`);
+      }
     },
     [showToast]
   );
@@ -611,21 +1237,23 @@ export function GalaxyProvider({ children }) {
     ({ name, email, password }) => {
       const cleanName = name.trim();
       const cleanEmail = email.trim().toLowerCase();
-      if (!cleanName) {
-        return { ok: false, error: "Apna poora naam likho." };
-      }
+      if (!cleanName) return { ok: false, error: "Apna poora naam likho." };
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         return { ok: false, error: "Valid email address enter karo." };
       }
       if (password.length < 6) {
-        return { ok: false, error: "Password kam se kam 6 characters ka hona chahiye." };
+        return {
+          ok: false,
+          error: "Password kam se kam 6 characters ka hona chahiye.",
+        };
       }
 
       const accounts = readStorage("mg_accounts", []);
       if (accounts.some((acc) => acc.email === cleanEmail)) {
         return {
           ok: false,
-          error: "Is email se account pehle se bana hai — Sign In tab use karein.",
+          error:
+            "Is email se account pehle se bana hai — Sign In tab use karein.",
         };
       }
 
@@ -650,16 +1278,15 @@ export function GalaxyProvider({ children }) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         return { ok: false, error: "Valid email address enter karo." };
       }
-      if (!password) {
-        return { ok: false, error: "Password enter karo." };
-      }
+      if (!password) return { ok: false, error: "Password enter karo." };
 
       const accounts = readStorage("mg_accounts", []);
       const found = accounts.find((acc) => acc.email === cleanEmail);
       if (!found) {
         return {
           ok: false,
-          error: "Account nahi mila! Niche 'Create Account' par click karke naya account banayein.",
+          error:
+            "Account nahi mila! Niche 'Create Account' par click karke naya account banayein.",
         };
       }
       if (found.password !== password) {
@@ -699,11 +1326,14 @@ export function GalaxyProvider({ children }) {
               return;
             }
             try {
-              const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-                headers: {
-                  Authorization: `Bearer ${tokenResponse.access_token}`,
-                },
-              });
+              const res = await fetch(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                {
+                  headers: {
+                    Authorization: `Bearer ${tokenResponse.access_token}`,
+                  },
+                }
+              );
               if (!res.ok) throw new Error("Failed to fetch Google profile");
               const profile = await res.json();
               const signedInUser = {
@@ -735,7 +1365,8 @@ export function GalaxyProvider({ children }) {
     } catch {
       return {
         ok: false,
-        error: "Google Sign-In script load nahi ho paayi. Internet connection check karein.",
+        error:
+          "Google Sign-In script load nahi ho paayi. Internet connection check karein.",
       };
     }
   }, [closeAuthModal, showToast]);
@@ -747,138 +1378,162 @@ export function GalaxyProvider({ children }) {
       audio.removeAttribute("src");
       audio.load();
     }
+    ytControllerRef.current?.stop();
     setHasLoadedSong(false);
-    setCurrentIndex(-1);
+    setCurrentSongId(null);
     setIsPlaying(false);
+    setIsTrackLoading(false);
+    setPlaybackError(null);
     setCurrentTime(0);
     setDuration(0);
     setProgressPct(0);
+    setExpandedTab(null);
     setUser(null);
     showToast("👋 Signed out — songs play karne ke liye dubara login karein.");
   }, [showToast]);
 
-  // Derived displayed songs + header metadata
-  const viewData = useMemo(() => {
-    const trimmedSearch = searchQuery.trim();
-    if (trimmedSearch) {
-      const q = trimmedSearch.toLowerCase();
-      const list = songs.filter(
-        (s) =>
-          s.title.toLowerCase().includes(q) ||
-          s.artist.toLowerCase().includes(q)
-      );
-      return {
-        title: `Search: "${trimmedSearch}"`,
-        subtitle: `${list.length} ${list.length === 1 ? "result" : "results"} found`,
-        showFilters: false,
-        list,
-        emptyMsg: "Koi bhi song nahi mila 😢",
-      };
+  const currentSong = currentSongId ? getTrackById(currentSongId) : null;
+
+  const mediaSeekTo = useCallback(
+    (seconds) => {
+      if (!hasLoadedSong || !currentSong) return;
+      const clamped = Math.max(0, Number(seconds) || 0);
+      if (currentSong.source === "youtube") {
+        ytControllerRef.current?.seekTo(clamped);
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = clamped;
+      }
+      setCurrentTime(clamped);
+      if (duration > 0) {
+        setProgressPct(Math.min(100, (clamped / duration) * 100));
+      }
+    },
+    [currentSong, duration, hasLoadedSong]
+  );
+
+  const mediaPlay = useCallback(() => {
+    if (!requireAuth()) return;
+    if (!hasLoadedSong || !currentSong) {
+      togglePlayPause();
+      return;
     }
-
-    if (activeView.type === "trending") {
-      const list = TRENDING_IDS.map((id) => songs.find((s) => s.id === id)).filter(Boolean);
-      return {
-        title: "Trending Now",
-        subtitle: "Sabse zyada bajne wale cosmic hits",
-        showFilters: false,
-        list,
-        emptyMsg: "Koi bhi song nahi mila 😢",
-      };
+    if (currentSong.source === "youtube") {
+      ytControllerRef.current?.play();
+    } else if (audioRef.current) {
+      audioRef.current.play().catch(() => {});
     }
+  }, [currentSong, hasLoadedSong, requireAuth, togglePlayPause]);
 
-    if (activeView.type === "library") {
-      const list = [...songs].sort((a, b) => a.title.localeCompare(b.title));
-      return {
-        title: "Library A–Z",
-        subtitle: `${songs.length} tracks sorted alphabetically`,
-        showFilters: false,
-        list,
-        emptyMsg: "Koi bhi song nahi mila 😢",
-      };
+  const mediaPause = useCallback(() => {
+    if (!hasLoadedSong || !currentSong) return;
+    if (currentSong.source === "youtube") {
+      ytControllerRef.current?.pause();
+    } else if (audioRef.current) {
+      audioRef.current.pause();
     }
+  }, [currentSong, hasLoadedSong]);
 
-    if (activeView.type === "favourites") {
-      const list = favourites.map((id) => songs.find((s) => s.id === id)).filter(Boolean);
-      return {
-        title: "Favourites",
-        subtitle: `${list.length} liked ${list.length === 1 ? "song" : "songs"}`,
-        showFilters: false,
-        list,
-        emptyMsg:
-          "Abhi koi favourite song nahi hai ❤️ — kisi bhi song pe heart click karo!",
-      };
-    }
-
-    if (activeView.type === "playlist") {
-      const pl = playlists.find((p) => p.id === activeView.playlistId);
-      const list = pl
-        ? pl.songs.map((sid) => songs.find((s) => s.id === sid)).filter(Boolean)
-        : [];
-      return {
-        title: pl ? pl.name : "Playlist",
-        subtitle: `${list.length} ${list.length === 1 ? "song" : "songs"} in playlist`,
-        showFilters: false,
-        list,
-        emptyMsg:
-          "Is playlist mein abhi koi song nahi hai 🎵 — song card ke + icon se add karo!",
-      };
-    }
-
-    const filtered =
-      artistFilter === "all"
-        ? songs
-        : songs.filter((s) =>
-            s.artist.toLowerCase().includes(artistFilter.toLowerCase())
-          );
-
-    return {
-      title: artistFilter === "all" ? "All Songs" : `${artistFilter} Hits`,
-      subtitle:
-        artistFilter === "all"
-          ? user
-            ? "Bajne do, rokna mat"
-            : "🔒 Songs play karne ke liye Login karein"
-          : `${filtered.length} songs`,
-      showFilters: true,
-      list: filtered,
-      emptyMsg: "Koi bhi song nahi mila 😢",
-    };
-  }, [activeView, artistFilter, favourites, playlists, searchQuery, user]);
-
-  const currentSong = currentIndex >= 0 ? songs[currentIndex] : null;
-
-  const value = {
-    playlists,
-    favourites,
-    user,
-    isGoogleConfigured: Boolean(GOOGLE_CLIENT_ID),
-    activeView,
-    artistFilter,
-    searchQuery,
-    setSearchQuery,
-    currentIndex,
-    currentSong,
+  useMediaSession({
+    track: currentSong,
     hasLoadedSong,
     isPlaying,
+    currentTime,
+    duration,
+    onPlay: mediaPlay,
+    onPause: mediaPause,
+    onPrevious: prevSong,
+    onNext: () => nextSong(true),
+    onSeekTo: mediaSeekTo,
+  });
+
+  const upNextTracks = useMemo(() => {
+    const activeQueue = queueIds.length
+      ? queueIds
+      : localSongs.map((s) => s.id);
+    const pos = currentSongId ? activeQueue.indexOf(currentSongId) : -1;
+    const orderedIds =
+      pos >= 0
+        ? [...activeQueue.slice(pos + 1), ...activeQueue.slice(0, pos)]
+        : activeQueue;
+    return orderedIds.map((id) => getTrackById(id)).filter(Boolean);
+  }, [currentSongId, getTrackById, queueIds]);
+
+  const recentlyPlayedSongs = useMemo(
+    () => recentlyPlayed.map((id) => getTrackById(id)).filter(Boolean),
+    [getTrackById, recentlyPlayed]
+  );
+
+  const likedSongsList = useMemo(
+    () => favourites.map((id) => getTrackById(id)).filter(Boolean),
+    [favourites, getTrackById]
+  );
+
+  const value = {
+    route,
+    navigate,
+    mainScrollRef,
+    songs: localSongs,
+    albums,
+    artists,
+    categories: BROWSE_CATEGORIES,
+    curatedPlaylists: CURATED_PLAYLISTS,
+    trendingState,
+    registerTracks,
+    getTrackById,
+    playlists,
+    favourites,
+    likedSongsList,
+    savedAlbums,
+    likedCurated,
+    recentlyPlayedSongs,
+    recentSearches,
+    songDurations,
+    user,
+    isGoogleConfigured: Boolean(GOOGLE_CLIENT_ID),
+    searchQuery,
+    setSearchQuery,
+    recordSearchTerm,
+    removeRecentSearch,
+    clearRecentSearches,
+    isSidebarCollapsed,
+    setIsSidebarCollapsed,
+    isRightPanelOpen,
+    setIsRightPanelOpen,
+    rightPanelTab,
+    setRightPanelTab,
+    toggleRightPanel,
+    expandedTab,
+    openExpandedPlayer,
+    closeExpandedPlayer,
+    currentSong,
+    currentSongId,
+    upNextTracks,
+    hasLoadedSong,
+    isPlaying,
+    isTrackLoading,
+    playbackError,
     currentTime,
     duration,
     progressPct,
     volume,
     isShuffling,
     repeatMode,
+    lyricsByVideoId,
+    lyricsLoading,
+    lyricsError,
     isCreatePlOpen,
     setIsCreatePlOpen,
-    addPlSongIndex,
-    setAddPlSongIndex,
+    addPlTrackId,
+    setAddPlTrackId,
+    openAddToPlaylistModal,
+    setAddPlSongIndex: openAddToPlaylistModal,
     reopenAddAfterCreate,
     setReopenAddAfterCreate,
     authModal,
     toast,
-    viewData,
     showToast,
-    scrollToMain,
     playSong,
+    playTrackList,
     togglePlayPause,
     nextSong,
     prevSong,
@@ -892,17 +1547,14 @@ export function GalaxyProvider({ children }) {
     toggleMute,
     toggleFavourite,
     toggleCurrentFavourite,
+    toggleSavedAlbum,
+    toggleLikedCurated,
     createPlaylist,
     deletePlaylist,
     toggleSongInPlaylist,
     removeSongFromPlaylist,
-    showAllSongs,
-    showTrending,
-    showLibrary,
-    showFavourites,
-    showPlaylist,
-    selectArtistFilter,
-    goHome,
+    shareCurrentView,
+    pwa,
     handleInstallClick,
     openAuthModal,
     closeAuthModal,
@@ -911,6 +1563,11 @@ export function GalaxyProvider({ children }) {
     signUpWithEmail,
     continueWithGoogle,
     signOutUser,
+    registerYoutubeController,
+    onYoutubeStateSync,
+    onYoutubeTimeSync,
+    onYoutubeEnded,
+    onYoutubeError,
   };
 
   return (

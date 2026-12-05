@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { songs } from "../data/songs";
 import { useGalaxy } from "../context/GalaxyContext";
 
 export default function CreatePlaylistModal() {
@@ -9,7 +8,8 @@ export default function CreatePlaylistModal() {
     createPlaylist,
     reopenAddAfterCreate,
     setReopenAddAfterCreate,
-    setAddPlSongIndex,
+    setAddPlTrackId,
+    getTrackById,
     toggleSongInPlaylist,
   } = useGalaxy();
 
@@ -37,11 +37,13 @@ export default function CreatePlaylistModal() {
     }
     setIsCreatePlOpen(false);
 
-    if (typeof reopenAddAfterCreate === "number" && songs[reopenAddAfterCreate]) {
-      const idx = reopenAddAfterCreate;
+    if (reopenAddAfterCreate !== null && reopenAddAfterCreate !== undefined) {
+      const track = getTrackById(reopenAddAfterCreate);
       setReopenAddAfterCreate(null);
-      toggleSongInPlaylist(created.id, songs[idx].id);
-      setAddPlSongIndex(idx);
+      if (track) {
+        toggleSongInPlaylist(created.id, track.id);
+        setAddPlTrackId(track.id);
+      }
     }
   };
 

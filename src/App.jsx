@@ -1,36 +1,92 @@
-import { GalaxyProvider } from "./context/GalaxyContext";
-import StarCanvas from "./components/StarCanvas";
-import Navbar from "./components/Navbar";
-import HeroSection from "./components/HeroSection";
-import Sidebar from "./components/Sidebar";
-import MobileToolbar from "./components/MobileToolbar";
-import SongsSection from "./components/SongsSection";
+import { GalaxyProvider, useGalaxy } from "./context/GalaxyContext";
+import ErrorBoundary from "./components/ErrorBoundary";
+import LeftSidebar from "./components/LeftSidebar";
+import TopBar from "./components/TopBar";
+import RightPanel from "./components/RightPanel";
 import PlayerBar from "./components/PlayerBar";
+import MobileBottomNav from "./components/MobileBottomNav";
+import ExpandedPlayer from "./components/ExpandedPlayer";
+import YouTubeAudioEngine from "./components/YouTubeAudioEngine";
 import CreatePlaylistModal from "./components/CreatePlaylistModal";
 import AddToPlaylistModal from "./components/AddToPlaylistModal";
 import AuthModal from "./components/AuthModal";
+import InstallGuideModal from "./components/InstallGuideModal";
+import {
+  OfflineStatusBanner,
+  UpdatePromptBanner,
+} from "./components/PwaStatusBanners";
 import Toast from "./components/Toast";
+import HomeView from "./views/HomeView";
+import SearchView from "./views/SearchView";
+import LibraryView from "./views/LibraryView";
+import DetailView from "./views/DetailView";
+import ArtistView from "./views/ArtistView";
+import ProfileView from "./views/ProfileView";
 
-export default function App() {
+function AppShell() {
+  const { route, mainScrollRef, isSidebarCollapsed, isRightPanelOpen } =
+    useGalaxy();
+
+  const renderPage = () => {
+    switch (route.page) {
+      case "search":
+        return <SearchView />;
+      case "library":
+        return <LibraryView />;
+      case "artist":
+        return <ArtistView />;
+      case "profile":
+        return <ProfileView />;
+      case "playlist":
+      case "album":
+      case "genre":
+        return <DetailView />;
+      case "home":
+      default:
+        return <HomeView />;
+    }
+  };
+
   return (
-    <GalaxyProvider>
-      <StarCanvas />
-      <Navbar />
-      <HeroSection />
+    <div
+      className={`sp-app-shell ${
+        isSidebarCollapsed ? "left-collapsed" : ""
+      } ${isRightPanelOpen ? "right-open" : "right-closed"}`}
+    >
+      <div className="sp-workspace">
+        <LeftSidebar />
 
-      <div className="main-layout" id="mainGrid">
-        <Sidebar />
-        <main className="mg-content">
-          <MobileToolbar />
-          <SongsSection />
+        <main className="sp-main-panel">
+          <TopBar />
+          <OfflineStatusBanner />
+          <div className="sp-main-scroll" ref={mainScrollRef}>
+            {renderPage()}
+          </div>
         </main>
+
+        <RightPanel />
       </div>
 
+      <YouTubeAudioEngine />
       <PlayerBar />
+      <MobileBottomNav />
+      <ExpandedPlayer />
       <CreatePlaylistModal />
       <AddToPlaylistModal />
       <AuthModal />
+      <InstallGuideModal />
+      <UpdatePromptBanner />
       <Toast />
-    </GalaxyProvider>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <GalaxyProvider>
+        <AppShell />
+      </GalaxyProvider>
+    </ErrorBoundary>
   );
 }

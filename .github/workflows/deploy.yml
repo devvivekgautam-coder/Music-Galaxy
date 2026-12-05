@@ -31,6 +31,8 @@ jobs:
       - name: Build
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_RAPIDAPI_KEY: ${{ vars.VITE_RAPIDAPI_KEY }}
+          VITE_RAPIDAPI_HOST: ${{ vars.VITE_RAPIDAPI_HOST }}
         run: npm run build
 
       - name: Upload artifact

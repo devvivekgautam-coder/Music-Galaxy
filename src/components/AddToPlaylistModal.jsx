@@ -1,24 +1,24 @@
-import { songs } from "../data/songs";
 import { useGalaxy } from "../context/GalaxyContext";
 
 export default function AddToPlaylistModal() {
   const {
     playlists,
-    addPlSongIndex,
-    setAddPlSongIndex,
+    addPlTrackId,
+    setAddPlTrackId,
+    getTrackById,
     setIsCreatePlOpen,
     setReopenAddAfterCreate,
     toggleSongInPlaylist,
   } = useGalaxy();
 
-  const isOpen = addPlSongIndex !== null && songs[addPlSongIndex];
-  const song = isOpen ? songs[addPlSongIndex] : null;
+  const song = addPlTrackId ? getTrackById(addPlTrackId) : null;
+  const isOpen = Boolean(song);
 
-  const close = () => setAddPlSongIndex(null);
+  const close = () => setAddPlTrackId(null);
 
   const createNewFromPicker = () => {
-    setReopenAddAfterCreate(addPlSongIndex);
-    setAddPlSongIndex(null);
+    setReopenAddAfterCreate(addPlTrackId);
+    setAddPlTrackId(null);
     setIsCreatePlOpen(true);
   };
 
